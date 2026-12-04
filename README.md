@@ -311,6 +311,10 @@ curl -X POST "http://localhost:18610/v1/chat/completions" \
 
 ### 2. 文生图（Image Generation）
 
+图片、图像编辑、图片异步任务和视频接口均支持可选 `account_id`，填写 `GET /admin/accounts` 返回的账号 `id`。省略或传 `null` 时使用自动调度；指定后排队、生成及重试始终使用该账号，不会切换到其他账号。编辑的 multipart 请求使用 `-F "account_id=<账号ID>"`。未知账号返回 404，禁用账号返回 409；完整示例见 [指定生成账号](API.md)。
+
+本地实例已于 2026-12-03 部署账号选择功能，并启用 `MUSE2API_MANAGED_DEPLOYMENT=1` 防止网页更新覆盖定制代码；当前账号可用性见 [API 执行说明](API.md)，镜像与回退信息见 [部署记录](docs/deployments/2026-12-03-account-routing.md)。
+
 ```bash
 curl -X POST "http://localhost:18610/v1/images/generations" \
   -H "Authorization: Bearer m2a_your_secret_key" \

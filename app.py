@@ -561,6 +561,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
 class ImageRequest(BaseModel):
     prompt: str
     model: str = "muse-image"
+    account_id: str | None = Field(default=None, min_length=1)
     n: int = 1
     size: str | None = None
     aspect_ratio: str | None = None
@@ -579,6 +580,7 @@ class ImageRequest(BaseModel):
 class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
+    account_id: str | None = Field(default=None, min_length=1)
     duration: int | None = None
     size: str | None = None
     aspect_ratio: str | None = None
@@ -1363,12 +1365,12 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
-                    alt = lease(rotate=True, force_rotate=True)
+                    alt = lease(account_id=account_id, rotate=True, force_rotate=True)
                 except (MuseAuthError, MuseGenerationError):
                     raise last_exc
                 cur_acc = alt
-                # An outage is not tied to the account, so the same one may retry it.
-                if not alt or (old_id and alt["id"] == old_id and not busy):
+                # Explicit requests stay pinned; automatic requests only retry the same account for outages.
+                if not alt or (not account_id and old_id and alt["id"] == old_id and not busy):
                     break
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
@@ -1475,6 +1477,18 @@ def _generic_upload_mime(mime: str) -> bool:
         "audio/m4a", "audio/x-flac", "audio/x-aac", "video/x-m4v")
 
 
+def _validate_generation_account(account_id: str | None) -> None:
+    if account_id is None:
+        return
+    if not isinstance(account_id, str) or not account_id:
+        raise HTTPException(422, "account_id 必须是非空字符串")
+    account = store.get_account(account_id)
+    if account is None:
+        raise HTTPException(404, "指定账号不存在")
+    if not account.get("enabled", True):
+        raise HTTPException(409, "指定账号已禁用")
+
+
 def _prepare_reference_images(images: list[str]) -> list[str]:
     """Validate and snapshot all sources before a task is accepted."""
     prepared = []
@@ -1499,8 +1513,12 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
     if idempotency_key and len(idempotency_key) > 256:
         raise HTTPException(400, "Idempotency-Key too long")
     key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
+    request_data = req.model_dump(by_alias=True)
+    if req.account_id is None:
+        # Preserve hashes of automatic requests accepted before account routing existed.
+        request_data.pop("account_id")
     request_hash = hashlib.sha256(json.dumps(
-        {"request": req.model_dump(by_alias=True), "references": reference_images},
+        {"request": request_data, "references": reference_images},
         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     with IMAGE_TASK_LOCK:
         tasks = list(store.tasks.values())
@@ -1532,6 +1550,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         try:
             res, acc_id = _run_generation(
                 prompt, "image", req.timeout or CFG.image_timeout,
+                account_id=req.account_id,
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
@@ -1555,6 +1574,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
 @app.post("/v1/images/tasks")
 def create_image_task(req: ImageRequest,
                       idempotency_key: str | None = Header(default=None), _=Depends(auth)):
+    _validate_generation_account(req.account_id)
     refs = _prepare_reference_images(_image_references(req))
     return _queue_image(req, build_image_prompt(req, _reference_kinds(refs)), refs, idempotency_key)
 
@@ -1574,6 +1594,7 @@ def get_image_task(task_id: str, _=Depends(auth)):
 
 @app.post("/v1/images/generations")
 async def images_generations(req: ImageRequest, _=Depends(auth)):
+    _validate_generation_account(req.account_id)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _image_references(req))
 
@@ -1583,7 +1604,8 @@ async def images_generations(req: ImageRequest, _=Depends(auth)):
         return _queue_image(req, prompt, ref_images)
     try:
         res, _acc = await asyncio.to_thread(
-            _run_generation, prompt, "image", timeout, reference_images=ref_images)
+            _run_generation, prompt, "image", timeout, account_id=req.account_id,
+            reference_images=ref_images)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
     except MuseGenerationError as exc:
@@ -1601,6 +1623,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     aspect_ratio = None
     response_format = "url"
     timeout = None
+    account_id = None
     ref_image_data: list[str] = []
     async_mode = False
 
@@ -1608,6 +1631,7 @@ async def images_edits(request: Request, _=Depends(auth)):
         form = await request.form(
             max_files=MAX_REFERENCE_IMAGES, max_fields=20)
         async_mode = form.get("async", False)
+        account_id = form.get("account_id")
         prompt = form.get("prompt") or ""
         model = form.get("model") or "muse-image"
         size = form.get("size")
@@ -1647,6 +1671,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     else:
         body = await request.json()
         async_mode = body.get("async", False)
+        account_id = body.get("account_id")
         prompt = body.get("prompt") or ""
         model = body.get("model") or "muse-image"
         size = body.get("size")
@@ -1660,12 +1685,14 @@ async def images_edits(request: Request, _=Depends(auth)):
         ref_image_data = _reference_list(raw_images, legacy, "images", {
             name: body.get(name) for name in ("videos", "audios", "files")})
 
+    _validate_generation_account(account_id)
     if not prompt:
         prompt = "参考此图片并进行生图创作"
 
     req_obj = ImageRequest(
         prompt=prompt,
         model=model,
+        account_id=account_id,
         size=size,
         aspect_ratio=aspect_ratio,
         response_format=response_format,
@@ -1682,6 +1709,7 @@ async def images_edits(request: Request, _=Depends(auth)):
     try:
         res, _acc = await asyncio.to_thread(
             _run_generation, full_prompt, "image", gen_timeout,
+            account_id=req_obj.account_id,
             reference_images=ref_image_data)
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
@@ -1695,6 +1723,7 @@ async def images_edits(request: Request, _=Depends(auth)):
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(auth)):
+    _validate_generation_account(req.account_id)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
 
@@ -1714,6 +1743,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
+                                          account_id=req.account_id,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
                 on_queue=timing.queued, on_error=timing.error)
             vurl = media_url(res["filename"])
